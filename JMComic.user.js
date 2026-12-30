@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JMComic 收藏夹管理器
 // @namespace    https://example.com/
-// @version      0.7.6
+// @version      0.7.7
 // @updateURL    https://raw.githubusercontent.com/ForgottenZ/many-tampermonkey/jmcomic-release/JMComic.user.js
 // @downloadURL  https://raw.githubusercontent.com/ForgottenZ/many-tampermonkey/jmcomic-release/JMComic.user.js
 // @description  收藏夹采集、联动筛选、筛选导出、WebDAV 同步、一键收藏与签到提醒
@@ -4140,8 +4140,61 @@
     return { ...folder,order,items:Object.fromEntries(order.map(id => [id,folder.items[id]])) };
   }
 
+  // Count changes by folder membership. Keep the summary exact and the local log bounded.
+  function davChanges(side) {
+    let added = 0, removed = 0, updated = 0, reordered = 0, folders = 0;
+    const lines = [];
+    const fields = {...detailLabels,title:'标题',addedAt:'添加时间',partIds:'分篇',partTitles:'分篇标题',detailVersion:'资料状态'};
+    const brief = text => text.replace(/\s+/g,' ').trim().slice(0,120);
+    const record = (name, text, item) => {
+      const title = item && cleanTitle(item.title);
+      lines.push(side + ' · 「' + brief(name) + '」' + text + (title ? ' · ' + brief(title) : ''));
+    };
+    function compare(name, before, after, previousName = name) {
+      if (!before && !after) return;
+      if (!before || !after || previousName !== name) {
+        folders++;
+        record(name,!before ? '新建文件夹' : !after ? '删除文件夹' : '原名「' + brief(previousName) + '」');
+      }
+      const old = before?.items || {}, next = after?.items || {};
+      const oldOrder = before?.order || [], order = after?.order || [];
+      let cursor = 0, moved = false;
+      for (const id of oldOrder) if (!next[id]) {
+        removed++;
+        record(name,'移除 ' + id,old[id]);
+      }
+      for (const id of order) {
+        if (!old[id]) {
+          added++;
+          record(name,'新增 ' + id,next[id]);
+          continue;
+        }
+        while (cursor < oldOrder.length && !next[oldOrder[cursor]]) cursor++;
+        if (oldOrder[cursor++] !== id) moved = true;
+        if (old[id] === next[id] || JSON.stringify(old[id]) === JSON.stringify(next[id])) continue;
+        updated++;
+        const changed = Object.keys(fields).filter(k=>JSON.stringify(old[id][k]) !== JSON.stringify(next[id][k]));
+        record(name,'更新 ' + id + ' · ' + changed.map(k=>fields[k]).join('、'),next[id]);
+      }
+      if (moved) { reordered++; record(name,'作品顺序变化'); }
+    }
+    function finish(keys, from, to) {
+      const config = keys.filter(k=>JSON.stringify(from[k]) !== JSON.stringify(to[k]));
+      const parts = [];
+      if (added || removed || updated) parts.push('新增 ' + added + '、移除 ' + removed + '、更新 ' + updated);
+      if (folders) parts.push('文件夹变动 ' + folders);
+      if (reordered) parts.push('顺序变动 ' + reordered + ' 个文件夹');
+      if (config.length) parts.push('配置变动 ' + config.length + ' 组');
+      if (config.length) lines.push(side + ' · 配置变动 · ' + config.map(k=>davGroups[k]).join('、'));
+      return {summary:side + ' · ' + (parts.join(' · ') || '无变化'),lines};
+    }
+    return {compare,finish};
+  }
+
   function davPlan(local, cloud, scope, direction, preferRemote, auto = null) {
     const push = direction === 'push', pull = direction === 'pull';
+    const localChanges = davChanges('本机'), remoteChanges = davChanges('云端');
+    const remoteRenames = new Map();
     const renames = new Map(), links = new Map();
     const selected = name => scope.all || scope.names.includes(name);
     let remoteFolders = cloud.folders, renamedCloud = false;
@@ -4160,6 +4213,7 @@
               (remote && remote.name !== link.name && remote.name !== f.name)) conflict();
           if (remote && remote.name !== f.name) {
             remoteFolders[j] = {...remote,name:f.name};
+            remoteRenames.set(f.name,remote.name);
             renamedCloud = true;
           }
         } else if (remote && remote.name !== f.name) {
@@ -4212,6 +4266,8 @@
       const live = davWithoutDeleted(folder,deleted);
       // An opted-out device keeps its own copies but must not revive a cloud deletion.
       merged.set(name,enabled ? live : folder);
+      if (!push) localChanges.compare(name,here,merged.get(name),oldName);
+      if (!pull) remoteChanges.compare(name,remote,live,remoteRenames.get(name));
       if (live) {
         const out = {...live};
         if (Object.keys(deleted).length) out.deleted = deleted;
@@ -4249,7 +4305,11 @@
         if (!prefs.memory.ui || typeof prefs.memory.ui !== 'object') throw Error('云端界面记忆格式异常。');
       }
     }
-    return { merged, removals, sent, received, links, renames, renamedCloud, payload:{ folders:[...right.values()], prefs }, prefs };
+    const sides = [];
+    if (!push) sides.push(localChanges.finish(scope.keys,localPrefs,prefs));
+    if (!pull && !cloud.snapshot) sides.push(remoteChanges.finish(scope.keys,cloud.prefs,prefs));
+    const changes = {summary:sides.map(s=>s.summary).join('\n'), lines:sides.flatMap(s=>s.lines)};
+    return { merged, removals, sent, received, links, renames, renamedCloud, changes, payload:{ folders:[...right.values()], prefs }, prefs };
   }
 
   function davApply(plan, keys, pull) {
@@ -4317,7 +4377,7 @@
   };
   let renderDavHistory = () => {};
 
-  // Only generated summaries and known error categories belong in the local history.
+  // Never include connection parameters, configuration values, or raw error messages.
   function davFailure(error) {
     const text = String(error?.message || '');
     const http = text.match(/WebDAV (GET|PUT|PROPFIND) 返回 HTTP \d{3}/);
@@ -4334,10 +4394,22 @@
     return '同步未完成，请检查连接和配置';
   }
 
-  function logDav(mode, result, detail) {
+  function logDav(mode, result, detail, changes) {
     try {
       const entry = {at:Date.now(),mode,result,detail};
-      GM_setValue(STORAGE_KEYS.davHistory,[entry,...davHistory()].slice(0,100));
+      if (changes?.lines.length) entry.lines = changes.lines;
+      const history = [entry,...davHistory()].slice(0,100);
+      // Preserve the latest nonempty report in full, even for very large libraries.
+      let used = 0;
+      for (const row of history) {
+        if (!row.lines?.length) continue;
+        if (used && used + row.lines.length > 5000) {
+          delete row.lines;
+          row.expired = true;
+          used = 5000;
+        } else used += row.lines.length;
+      }
+      GM_setValue(STORAGE_KEYS.davHistory,history);
       renderDavHistory();
     } catch { /* Logging must not turn a completed write into a retry. */ }
   }
@@ -4539,8 +4611,9 @@
           const text = due.reason + ' · ' + (write ? applied ? '已合并' : '已上传' : applied ? '已更新本机' : '双方一致') +
               (write && exists && !read.tag ? ' · PROPFIND 已核验' : '') +
               (plan.sent || plan.received ? ' · 删除记录上传 ' + plan.sent + ' 条，本机移除 ' + plan.received + ' 部' : '');
-          GM_setValue(STORAGE_KEYS.davStatus, {id:auto.id,started,ok:Date.now(),rev:change?.rev,text});
-          logDav('自动合并','成功',text + ' · ' + folderCount + ' 个文件夹 · ' + scope.keys.length + ' 组配置');
+          const report = text + ' · 范围 ' + folderCount + ' 个文件夹 · ' + scope.keys.length + ' 组配置\n' + plan.changes.summary;
+          GM_setValue(STORAGE_KEYS.davStatus, {id:auto.id,started,ok:Date.now(),rev:change?.rev,text:report});
+          logDav('自动合并','成功',report,plan.changes);
         } catch (err) {
           if (!valid()) return;
           if (err.pauseAuto) {
@@ -4594,7 +4667,7 @@
       '同名文件夹按 ID 合并，不传播删除。') :
       '将覆盖' + (direction === 'push' ? '云端' : '本机') + '选中范围，新增 ' + added +
       ' 条，移除 ' + removed + ' 条，删除 ' + deleted + ' 个文件夹。';
-    const parts = [warning, '文件夹 ' + lines.length + ' 个', ...lines.slice(0,8)];
+    const parts = [warning, '预计变化',plan.changes.summary, '文件夹 ' + lines.length + ' 个', ...lines.slice(0,8)];
     if (lines.length > 8) parts.push('另有 ' + (lines.length - 8) + ' 个文件夹');
     if (scope.keys.length) parts.push('配置：' + scope.keys.map(k=>davGroups[k]).join('、'));
     if (scope.keys.includes('domains')) parts.push('信任域名：' + plan.prefs.domains.join('、'));
@@ -4618,7 +4691,7 @@
         button{cursor:pointer;padding:5px 12px}button:hover{border-color:#b0cffd}
         button:disabled{opacity:.6;cursor:wait} #sync{background:#3056b5}
         #sync.danger{background:#903342} #names{max-height:150px;overflow:auto}
-        [hidden]{display:none!important} #message{color:#c1d9ff;overflow-wrap:anywhere}
+        [hidden]{display:none!important} #message{color:#c1d9ff;overflow-wrap:anywhere;white-space:pre-line}
         #message.error,#autoStatus.error{color:#ffb6b6} fieldset{border:0;min-width:0;padding:0;margin:0}
         .auto{border-top:1px solid #54637a;margin-top:12px;padding-top:10px}
         .auto input[type=number]{width:74px;min-width:0}
@@ -4626,6 +4699,17 @@
         #history{max-height:min(35vh,320px);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
         #history div{padding:8px 0;border-top:1px solid #485872;white-space:pre-line}
         #history .error{color:#ffc0ae}
+        #history button{display:block;margin-top:5px}
+        #changes[open]{display:flex;flex-direction:column;width:min(620px,96vw);max-width:96vw;
+          max-height:88vh;max-height:88dvh;margin:auto;padding:12px;border:1px solid #58749b;
+          border-radius:10px;background:#1e2633;color:#eff4ff;overflow:hidden}
+        #changes::backdrop{background:#0009}
+        #changes .row{margin:0 0 8px}
+        #changeTitle{flex:1;min-width:0;overflow-wrap:anywhere}
+        #changeRows{overflow:auto;overscroll-behavior:contain;min-height:0}
+        #changeRows div{padding:8px 3px;border-top:1px solid #465873;overflow-wrap:anywhere}
+        #changeSide{max-width:100%}
+        #changeCount{font-size:13px;color:#bddcff}
         button.jm-help{width:17px;height:17px;padding:0;border-radius:50%;line-height:1;font-size:12px}
         @media(max-width:600px),(pointer:coarse) and (max-height:540px) {
           .row{gap:7px;margin:10px 0}
@@ -4662,7 +4746,8 @@
             <button id="refresh">刷新文件夹</button></div>
           <div class="row" id="names" hidden></div>
           <div class="row" id="groups"></div>
-          <div class="row"><button id="sync">双向合并</button><span id="hint"></span></div>
+          <div class="row"><button id="sync">双向合并</button><span id="hint"></span>
+            <button type="button" id="recentChanges">最近变化</button></div>
           <div class="auto">
             <h4>自动同步 · 双向合并</h4>
             <div class="row">
@@ -4686,8 +4771,53 @@
         <div class="row"><button type="button" id="showHistory" aria-expanded="false">同步日志</button>
           <button type="button" id="clearHistory" hidden>清空日志</button></div>
         <div id="history" hidden></div>
+        <dialog id="changes" aria-labelledby="changeTitle">
+          <div class="row"><strong id="changeTitle"></strong><button id="closeChanges">关闭</button></div>
+          <div class="row"><select id="changeSide" aria-label="变化位置">
+            <option value="">两端</option><option>本机</option><option>云端</option></select>
+            <input type="search" id="changeQuery" aria-label="搜索同步变化" placeholder="ID、标题、文件夹或字段"></div>
+          <div class="row"><span id="changeCount" role="status"></span></div>
+          <div id="changeRows"></div>
+        </dialog>
       </details>`;
     const el = id => shadow.getElementById(id);
+    function showChanges(entry) {
+      const dialog = el('changes'), rows = el('changeRows');
+      const query = el('changeQuery'), side = el('changeSide');
+      el('changeTitle').textContent = entry ? entry.mode + ' · ' + new Date(entry.at).toLocaleString() : '最近变化';
+      query.value = side.value = '';
+      const render = () => {
+        const term = fold(query.value.trim());
+        const matches = (entry?.lines || []).filter(line=>
+          (!side.value || line.startsWith(side.value + ' · ')) && (!term || fold(line).includes(term)));
+        let offset = 0;
+        rows.replaceChildren();
+        rows.scrollTop = 0;
+        el('changeCount').textContent = entry ? '共 ' + matches.length + ' 条变化' : '暂无可查看的变化，旧版日志没有作品明细。';
+        const more = choice('显示更多',append);
+        function append() {
+          more.remove();
+          const end = Math.min(offset+60,matches.length);
+          while (offset < end) {
+            const row = document.createElement('div');
+            row.textContent = matches[offset++];
+            rows.append(row);
+          }
+          if (offset < matches.length) rows.append(more);
+        }
+        append();
+      };
+      query.oninput = side.onchange = render;
+      render();
+      el('closeChanges').onclick = () => dialog.close();
+      dialog.addEventListener('close',()=>{
+        query.oninput = side.onchange = null;
+        rows.replaceChildren();
+        query.value = '';
+      },{once:true});
+      dialog.showModal();
+    }
+    el('recentChanges').onclick = () => showChanges(davHistory().find(row=>row.lines?.length));
     renderDavHistory = () => {
       if (!host.isConnected || el('history').hidden) return;
       const list = el('history');
@@ -4696,6 +4826,9 @@
         const row = document.createElement('div');
         if (entry.result !== '成功') row.className = 'error';
         row.textContent = new Date(entry.at).toLocaleString() + ' · ' + entry.mode + ' · ' + entry.result + '\n' + entry.detail;
+        if (Array.isArray(entry.lines) && entry.lines.length) {
+          row.append(choice('查看变化',()=>showChanges(entry)));
+        } else if (entry.expired) row.append('（仅保留摘要）');
         list.append(row);
       }
       if (!list.childElementCount) list.textContent = '暂无同步记录。仅本机保留最近 100 条。';
@@ -4942,7 +5075,7 @@
         }
         deletionPolicy = {...options,scope};
       }
-      const plan = davPlan(local,cloud,scope,direction,preferRemote,deletionPolicy);
+      const plan = davPlan(local,snapshot ? {...cloud,snapshot:true} : cloud,scope,direction,preferRemote,deletionPolicy);
       const summary = davSummary(plan,local,cloud,scope,direction);
       if (options) {
         if (options.change && !scope.all && !scope.names.length) throw Error('按收藏变动同步需选择文件夹。');
@@ -4971,11 +5104,12 @@
         remoteNames = plan.payload.folders.map(folder => folder.name);
         populate();
       }
-      logDav(snapshot ? '快照恢复' : manualMode(),'成功',plan.merged.size + ' 个文件夹 · ' + scope.keys.length + ' 组配置' +
+      const report = '范围 ' + plan.merged.size + ' 个文件夹 · ' + scope.keys.length + ' 组配置' +
         (fallback ? ' · PROPFIND 已核验' : '') +
-        (plan.sent || plan.received ? ' · 删除记录上传 ' + plan.sent + ' 条，本机移除 ' + plan.received + ' 部' : ''));
-      message('同步完成 · ' + plan.merged.size + ' 个文件夹 · ' + scope.keys.length + ' 组配置 · ' +
-        new Date().toLocaleTimeString() + (fallback ? ' · PROPFIND 已核验' : '') +
+        (plan.sent || plan.received ? ' · 删除记录上传 ' + plan.sent + ' 条，本机移除 ' + plan.received + ' 部' : '') +
+        '\n' + plan.changes.summary;
+      logDav(snapshot ? '快照恢复' : manualMode(),'成功',report,plan.changes);
+      message('同步完成 · ' + new Date().toLocaleTimeString() + ' · ' + report +
         (scope.keys.length && !push ? '。请刷新页面应用配置。' : ''));
     }
     for (const id of ['test','read','sync','saveAuto']) {
